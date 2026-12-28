@@ -89,6 +89,13 @@ check "mkosi.conf targets Debian" grep -qx 'Distribution=debian' "${TOP}/mkosi.c
 check "mkosi.conf targets trixie" grep -qx 'Release=trixie' "${TOP}/mkosi.conf"
 check "mkosi.conf builds a disk image" grep -qx 'Format=disk' "${TOP}/mkosi.conf"
 check "mkosi.conf is bootable" grep -qx 'Bootable=yes' "${TOP}/mkosi.conf"
+check "mkosi.conf includes systemd-boot-efi" grep -qx '[[:space:]]*systemd-boot-efi' "${TOP}/mkosi.conf"
+for pkg in grub-pc-bin grub-efi-amd64-bin; do
+    check_fails "shared mkosi.conf omits x86-only ${pkg}" grep -qx "[[:space:]]*${pkg}" "${TOP}/mkosi.conf"
+    for prof in amd64 installer; do
+        check "${prof} profile includes ${pkg}" grep -qx "[[:space:]]*${pkg}" "${TOP}/mkosi.profiles/${prof}/mkosi.conf"
+    done
+done
 check "mkosi.conf enables BIOS boot" grep -qx 'BiosBootloader=grub' "${TOP}/mkosi.conf"
 check "mkosi.conf allows network for postinst" grep -qx 'WithNetwork=yes' "${TOP}/mkosi.conf"
 for pkg in systemd systemd-resolved openssh-server avahi-daemon qemu-guest-agent cloud-init git python3 ansible-core curl jq ca-certificates dialog nfs-common cifs-utils parted e2fsprogs dosfstools mtools sudo kmod; do

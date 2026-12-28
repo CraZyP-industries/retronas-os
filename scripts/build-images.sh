@@ -52,6 +52,21 @@ need qemu-img
 need xz
 need sha256sum
 
+# GitHub-hosted runners are ephemeral. sudo drops GITHUB_ACTIONS, so inspect
+# parent processes as well to avoid changing local build behavior.
+is_github_hosted() {
+    [ "$(id -u)" -eq 0 ] || return 1
+    local p="$$" env
+    while [[ "${p}" =~ ^[0-9]+$ ]] && [ "${p}" -gt 1 ]; do
+        env="$(tr '\0' '\n' < "/proc/${p}/environ" 2>/dev/null || true)"
+        if grep -qx 'GITHUB_ACTIONS=true' <<< "${env}" && grep -qx 'RUNNER_ENVIRONMENT=github-hosted' <<< "${env}"; then
+            return 0
+        fi
+        p="$(awk '/^PPid:/ {print $2}' "/proc/${p}/status" 2>/dev/null || true)"
+    done
+    return 1
+}
+
 build_one() {
     local arch="$1" raw base
     base="retronas-os-${arch}"
@@ -67,6 +82,10 @@ build_one() {
     [ -f "${raw}" ] || die "raw image not found: ${raw}"
 
     mkdir -p "${OUT}"
+    # The workflow runs smoke tests without sudo and writes their logs to dist.
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ] && [ "${OUT}" = "${TOP}/dist" ]; then
+        chown "${SUDO_UID}:${SUDO_GID}" "${OUT}"
+    fi
     echo "==> ${base}.qcow2"
     qemu-img convert -f raw -O qcow2 -c -o compression_type=zlib "${raw}" "${OUT}/${base}.qcow2"
 
@@ -79,6 +98,17 @@ build_one() {
 
         echo "==> ${base}.vhdx"
         qemu-img convert -f raw -O vhdx -o subformat=dynamic "${raw}" "${OUT}/${base}.vhdx"
+    fi
+
+    if [ "${SKIP_BUILD}" -eq 0 ] && is_github_hosted; then
+        echo "==> removing intermediate ${arch} files to free runner disk space"
+        rm -f "${raw}" "${TOP}/mkosi.output/${base}" "${TOP}/mkosi.output/${base}.initrd" "${TOP}/mkosi.output/${base}.vmlinuz"
+        if [ "${arch}" = "amd64" ]; then
+            rm -rf /var/cache/mkosi/debian~trixie~x86-64
+        else
+            rm -rf /var/cache/mkosi/debian~trixie~arm64
+        fi
+        df -h "${TOP}"
     fi
 }
 
