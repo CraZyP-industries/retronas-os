@@ -1,0 +1,8 @@
+{
+  "id": "custom",
+  "name": "Custom (RetroNAS menu)",
+  "description": "Install nothing automatically. Drops into the /opt/retronas/retronas.sh menu so you can pick modules yourself.",
+  "modules": [],
+  "docker": false,
+  "custom_menu": true
+}

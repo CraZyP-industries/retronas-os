@@ -1,0 +1,13 @@
+[Unit]
+Description=RetroNAS appliance console banner (IP, retronas.local, SSH fingerprint)
+After=network.target ssh.service
+Wants=ssh.service
+Before=getty.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/retronas-banner
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

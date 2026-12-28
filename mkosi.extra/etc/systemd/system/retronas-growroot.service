@@ -1,0 +1,13 @@
+[Unit]
+Description=Grow the RetroNAS appliance root partition to fill the disk
+ConditionPathExists=!/var/lib/retronas-os/growroot.done
+After=systemd-repart.service
+Before=retronas-firstboot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/retronas-growroot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

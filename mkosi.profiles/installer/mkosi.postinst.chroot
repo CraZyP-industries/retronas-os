@@ -1,0 +1,38 @@
+#!/bin/bash
+# Installer live system post-install: start the TUI installer on tty1.
+set -euo pipefail
+
+chmod 0755 /usr/local/sbin/retronas-baremetal-install
+systemctl enable retronas-installer.service
+# The installer profile inherits the appliance extra tree. The appliance
+# first-boot wizard also claims tty1, so disable it (and growroot) here or
+# the live ISO shows the hostname wizard instead of the disk installer.
+systemctl disable retronas-firstboot.service || true
+systemctl disable retronas-growroot.service || true
+# sshd is present from the appliance package set, but openssh-client
+# (ssh-keygen) is not, so the host-key drop-in makes ssh.service fail and
+# paint FAILED over the installer dialog.
+systemctl disable ssh.service ssh.socket || true
+systemctl mask ssh.service || true
+systemctl enable systemd-networkd.service || true
+systemctl mask ModemManager.service || true
+
+install -d -m 0755 /etc/systemd/network
+cat > /etc/systemd/network/20-wired.network <<'NET'
+[Match]
+Type=ether
+
+[Network]
+DHCP=yes
+NET
+
+cat > /etc/issue <<'ISSUE'
+RetroNAS Appliance OS - bare-metal installer
+
+  The installer starts automatically on tty1.
+  To run it again: sudo retronas-baremetal-install
+  To list disks:   sudo retronas-baremetal-install --list-disks
+
+ISSUE
+echo retronas-installer > /etc/hostname
+passwd --lock root >/dev/null || true

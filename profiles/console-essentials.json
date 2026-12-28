@@ -1,0 +1,19 @@
+{
+  "id": "console-essentials",
+  "name": "Console Essentials",
+  "description": "Samba, FTP, ROM Manager + RomM Bridge, and console ROM servers for PS2, GameCube, Wii, 3DS, Vita and Switch.",
+  "modules": [
+    "samba",
+    "proftpd",
+    "rom_manager",
+    "ps2_openps2loader",
+    "gamecube_swiss",
+    "3ds_qr_codes",
+    "3ds_ciaserver",
+    "vita_pkgj",
+    "switch_nut",
+    "console_storage_presets"
+  ],
+  "docker": false,
+  "custom_menu": false
+}

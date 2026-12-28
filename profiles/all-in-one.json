@@ -1,0 +1,19 @@
+{
+  "id": "all-in-one",
+  "name": "All-in-One",
+  "description": "Full core NAS (Samba, FTP, Netatalk 4) + Update Hubs + Install Hub + ROM Manager + LanDisc + ResFork.",
+  "modules": [
+    "samba",
+    "proftpd",
+    "netatalk4",
+    "legacy_os_updates",
+    "legacy_winupdate",
+    "mac_updates",
+    "install_hub",
+    "rom_manager",
+    "landisc",
+    "resfork"
+  ],
+  "docker": false,
+  "custom_menu": false
+}

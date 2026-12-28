@@ -1,0 +1,521 @@
+#!/bin/bash
+# RetroNAS appliance storage helper.
+#
+# Attaches /data/retronas from one of:
+#   disk      secondary virtual disk / physical disk (auto-detect, format if blank, mount by UUID)
+#   nfs       TrueNAS / Synology / Unraid NFSv3 or NFSv4 export
+#   smb       SMB/CIFS share
+#   virtiofs  KVM / Unraid virtiofs tag
+#   none      leave /data/retronas on the OS disk
+#
+# Also checks UID/GID ownership against the retronas user (configurable to match
+# NAS datasets such as TrueNAS 1000:3000) and verifies loop devices plus
+# dosfstools/mtools for DOS FAT images stored on NAS-backed /data/retronas.
+#
+# Sandbox testing: set RETRONAS_OS_ROOT to a temporary directory; every system
+# path is resolved under it and no real mount/format commands are executed.
+set -euo pipefail
+
+ROOT="${RETRONAS_OS_ROOT:-}"
+FSTAB="${ROOT}/etc/fstab"
+DATA_DIR="${ROOT}/data/retronas"
+CONF_DIR="${ROOT}/etc/retronas-os"
+STATE_DIR="${ROOT}/var/lib/retronas-os"
+VARS="${ROOT}/opt/retronas/ansible/retronas_vars.yml"
+MOUNTPOINT="/data/retronas"
+MARKER="# retronas-os /data/retronas"
+
+ACTION="setup"
+TYPE=""
+DISK=""
+SOURCE=""
+NFS_VERS=""
+SMB_USER=""
+SMB_PASS_FILE=""
+SMB_VERS=""
+UID_WANT=""
+GID_WANT=""
+FIX_PERMS=0
+FORCE_FORMAT=0
+DRY_RUN=0
+ASSUME_YES=0
+WARNINGS=0
+
+log()  { printf '%s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; WARNINGS=$((WARNINGS + 1)); }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'USAGE'
+Usage: retronas-storage-setup [options]
+
+Attach /data/retronas and check NAS permissions and DOS FAT loop-mount support.
+
+Actions:
+  --check                 Report mount, ownership, loop and FAT tool status (no changes)
+  --type TYPE             disk | nfs | smb | virtiofs | none   (default: auto-detect disk)
+
+Sources:
+  --disk DEVICE           Secondary disk or partition for --type disk (default: auto-detect)
+  --source SOURCE         nfs: SERVER:/EXPORT   smb: //SERVER/SHARE   virtiofs: TAG
+  --nfs-version 3|4       NFS protocol version (default: negotiate)
+  --smb-user USER         SMB username (omit for guest)
+  --smb-password-file F   File containing the SMB password
+  --smb-version VER       SMB dialect, e.g. 2.1 or 3.0 (default: negotiate)
+
+Ownership:
+  --uid N --gid N         Make the retronas user/group use this UID/GID (match NAS dataset)
+  --fix-perms             chown /data/retronas to retronas:retronas when it is a local filesystem
+  --force-format          Allow formatting a disk that already has a partition table
+
+General:
+  --dry-run               Print what would be done without changing anything
+  --yes                   Do not prompt
+  -h, --help              Show this help
+USAGE
+}
+
+run() {
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        printf 'DRY-RUN:'
+        printf ' %q' "$@"
+        printf '\n'
+        return 0
+    fi
+    "$@"
+}
+
+in_sandbox() { [ -n "${ROOT}" ]; }
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --check) ACTION="check" ;;
+            --type) TYPE="${2:-}"; shift ;;
+            --disk) DISK="${2:-}"; shift ;;
+            --source) SOURCE="${2:-}"; shift ;;
+            --nfs|--nfs-source) TYPE="nfs"; SOURCE="${2:-}"; shift ;;
+            --smb|--smb-source) TYPE="smb"; SOURCE="${2:-}"; shift ;;
+            --virtiofs) TYPE="virtiofs"; SOURCE="${2:-}"; shift ;;
+            --nfs-version) NFS_VERS="${2:-}"; shift ;;
+            --smb-user) SMB_USER="${2:-}"; shift ;;
+            --smb-password-file) SMB_PASS_FILE="${2:-}"; shift ;;
+            --smb-version) SMB_VERS="${2:-}"; shift ;;
+            --uid) UID_WANT="${2:-}"; shift ;;
+            --gid) GID_WANT="${2:-}"; shift ;;
+            --fix-perms) FIX_PERMS=1 ;;
+            --force-format) FORCE_FORMAT=1 ;;
+            --dry-run) DRY_RUN=1 ;;
+            --yes|-y) ASSUME_YES=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) usage >&2; die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    case "${TYPE}" in
+        ""|disk|nfs|smb|virtiofs|none) ;;
+        *) die "invalid --type '${TYPE}' (disk|nfs|smb|virtiofs|none)" ;;
+    esac
+    if [ -n "${UID_WANT}" ] && ! [[ "${UID_WANT}" =~ ^[0-9]+$ ]]; then die "--uid must be numeric"; fi
+    if [ -n "${GID_WANT}" ] && ! [[ "${GID_WANT}" =~ ^[0-9]+$ ]]; then die "--gid must be numeric"; fi
+    if [ -n "${NFS_VERS}" ] && ! [[ "${NFS_VERS}" =~ ^(3|4|4\.0|4\.1|4\.2)$ ]]; then die "--nfs-version must be 3 or 4"; fi
+}
+
+# ---------- identity ----------
+
+passwd_field() {
+    # passwd_field <file> <name> <field>
+    awk -F: -v n="$2" -v f="$3" '$1 == n { print $f; exit }' "$1" 2>/dev/null || true
+}
+
+retronas_uid() {
+    local v
+    v="$(passwd_field "${ROOT}/etc/passwd" retronas 3)"
+    if [ -z "${v}" ] && ! in_sandbox; then v="$(id -u retronas 2>/dev/null || true)"; fi
+    echo "${v:-1000}"
+}
+
+retronas_gid() {
+    local v
+    v="$(passwd_field "${ROOT}/etc/group" retronas 3)"
+    if [ -z "${v}" ] && ! in_sandbox; then v="$(getent group retronas 2>/dev/null | cut -d: -f3 || true)"; fi
+    echo "${v:-1000}"
+}
+
+set_ids() {
+    [ -n "${UID_WANT}${GID_WANT}" ] || return 0
+    local cur_uid cur_gid
+    cur_uid="$(retronas_uid)"
+    cur_gid="$(retronas_gid)"
+    if [ -n "${UID_WANT}" ] && [ "${UID_WANT}" != "${cur_uid}" ]; then
+        log "Setting retronas UID ${cur_uid} -> ${UID_WANT}"
+        if in_sandbox; then
+            [ "${DRY_RUN}" -eq 1 ] || sed -i -E "s/^(retronas:[^:]*:)[0-9]+:/\1${UID_WANT}:/" "${ROOT}/etc/passwd"
+        else
+            run usermod --uid "${UID_WANT}" retronas
+        fi
+    fi
+    if [ -n "${GID_WANT}" ] && [ "${GID_WANT}" != "${cur_gid}" ]; then
+        log "Setting retronas GID ${cur_gid} -> ${GID_WANT}"
+        if in_sandbox; then
+            [ "${DRY_RUN}" -eq 1 ] || sed -i -E "s/^(retronas:[^:]*:)[0-9]+:/\1${GID_WANT}:/" "${ROOT}/etc/group"
+        else
+            run groupmod --gid "${GID_WANT}" retronas
+            run usermod --gid "${GID_WANT}" retronas
+        fi
+    fi
+    if [ "${DRY_RUN}" -eq 0 ] && [ -d "${ROOT}/opt/retronas" ]; then
+        run chown -R retronas:retronas "${ROOT}/opt/retronas" 2>/dev/null || true
+    fi
+}
+
+# ---------- fstab ----------
+
+write_fstab_entry() {
+    # write_fstab_entry <spec> <fstype> <options> <pass>
+    local spec="$1" fstype="$2" opts="$3" pass="$4" line
+    line="${spec}  ${MOUNTPOINT}  ${fstype}  ${opts}  0  ${pass}  ${MARKER}"
+    mkdir -p "$(dirname "${FSTAB}")"
+    touch "${FSTAB}"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        log "DRY-RUN: fstab entry: ${line}"
+        return 0
+    fi
+    cp "${FSTAB}" "${FSTAB}.retronas-os.bak"
+    awk -v mp="${MOUNTPOINT}" -v marker="${MARKER}" '
+        $0 ~ marker { next }
+        $1 !~ /^#/ && $2 == mp { next }
+        { print }
+    ' "${FSTAB}" > "${FSTAB}.tmp"
+    printf '%s\n' "${line}" >> "${FSTAB}.tmp"
+    mv "${FSTAB}.tmp" "${FSTAB}"
+    log "fstab: ${line}"
+}
+
+mount_data() {
+    if in_sandbox; then
+        mkdir -p "${DATA_DIR}"
+        log "sandbox: skipping mount of ${MOUNTPOINT}"
+        return 0
+    fi
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        log "DRY-RUN: systemctl daemon-reload && mount ${MOUNTPOINT}"
+        return 0
+    fi
+    systemctl daemon-reload || true
+    mkdir -p "${MOUNTPOINT}"
+    if mountpoint -q "${MOUNTPOINT}"; then
+        log "${MOUNTPOINT} already mounted"
+    else
+        mount "${MOUNTPOINT}" || warn "could not mount ${MOUNTPOINT} yet (nofail keeps boot going)"
+    fi
+}
+
+# ---------- disk detection ----------
+
+root_disk() {
+    local src parent
+    src="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+    [ -n "${src}" ] || return 0
+    parent="$(lsblk -n -o PKNAME "${src}" 2>/dev/null | head -n1 || true)"
+    if [ -n "${parent}" ]; then echo "/dev/${parent}"; else echo "${src}"; fi
+}
+
+detect_secondary_disk() {
+    if [ -n "${RETRONAS_OS_DISK_LIST:-}" ]; then
+        # Test hook: newline or space separated candidate disks.
+        tr ' ' '\n' <<< "${RETRONAS_OS_DISK_LIST}" | awk 'NF { print; exit }'
+        return 0
+    fi
+    local rd name type _rm
+    rd="$(root_disk)"
+    while read -r name type _rm; do
+        [ "${type}" = "disk" ] || continue
+        [ "/dev/${name}" = "${rd}" ] && continue
+        case "${name}" in loop*|sr*|ram*|zram*) continue ;; esac
+        echo "/dev/${name}"
+        return 0
+    done < <(lsblk -dn -o NAME,TYPE,RM 2>/dev/null || true)
+}
+
+blkid_value() {
+    blkid -s "$2" -o value "$1" 2>/dev/null || true
+}
+
+setup_disk() {
+    local dev="${DISK}" part uuid fstype parts
+    if [ -z "${dev}" ]; then
+        dev="$(detect_secondary_disk || true)"
+        [ -n "${dev}" ] || die "no secondary disk found; pass --disk DEVICE or use --type nfs|smb|virtiofs"
+        log "Auto-detected secondary disk: ${dev}"
+    fi
+    if in_sandbox && [ ! -e "${dev}" ] && [ "${DRY_RUN}" -eq 0 ]; then
+        die "disk ${dev} not found"
+    fi
+
+    # Prefer an existing partition; otherwise use the whole device or create one.
+    part=""
+    if [[ "${dev}" =~ [0-9]$ ]] && [[ "${dev}" =~ (nvme|mmcblk|loop) ]] && [[ "${dev}" =~ p[0-9]+$ ]]; then
+        part="${dev}"
+    elif [[ "${dev}" =~ [a-z][0-9]+$ ]] && [[ ! "${dev}" =~ (nvme|mmcblk) ]]; then
+        part="${dev}"
+    fi
+
+    fstype=""
+    if [ -n "${part}" ]; then
+        fstype="$(blkid_value "${part}" TYPE)"
+    else
+        parts="$(lsblk -ln -o NAME,TYPE "${dev}" 2>/dev/null | awk '$2 == "part" { print $1 }' || true)"
+        if [ -n "${parts}" ]; then
+            part="/dev/$(head -n1 <<< "${parts}")"
+            fstype="$(blkid_value "${part}" TYPE)"
+            log "Using existing partition ${part}"
+        else
+            fstype="$(blkid_value "${dev}" TYPE)"
+            if [ -n "${fstype}" ]; then
+                part="${dev}"
+            else
+                if [ -n "$(blkid_value "${dev}" PTTYPE)" ] && [ "${FORCE_FORMAT}" -eq 0 ]; then
+                    die "${dev} has a partition table but no partitions; pass --force-format to repartition"
+                fi
+                part="${dev}1"
+                [[ "${dev}" =~ (nvme|mmcblk) ]] && part="${dev}p1"
+                log "Creating GPT partition on blank disk ${dev}"
+                run parted --script "${dev}" mklabel gpt mkpart retronas-data ext4 1MiB 100%
+                run partprobe "${dev}" || true
+                fstype=""
+            fi
+        fi
+    fi
+
+    if [ -z "${fstype}" ]; then
+        log "Formatting ${part} as ext4"
+        run mkfs.ext4 -F -L retronas-data "${part}"
+        uuid=""
+        [ "${DRY_RUN}" -eq 1 ] || uuid="$(blkid_value "${part}" UUID)"
+    elif [ "${fstype}" = "ext4" ] || [ "${fstype}" = "ext3" ] || [ "${fstype}" = "xfs" ] || [ "${fstype}" = "btrfs" ]; then
+        uuid="$(blkid_value "${part}" UUID)"
+        log "Keeping existing ${fstype} filesystem on ${part}"
+    else
+        die "${part} has unsupported filesystem '${fstype}'"
+    fi
+    [ -n "${uuid}" ] || uuid="DRYRUN-UUID"
+    write_fstab_entry "UUID=${uuid}" "${fstype:-ext4}" "defaults,nofail,x-systemd.device-timeout=30s" "2"
+    mount_data
+}
+
+setup_nfs() {
+    [ -n "${SOURCE}" ] || die "--source SERVER:/EXPORT is required for NFS"
+    [[ "${SOURCE}" =~ ^[^:/[:space:]]+:/.+ ]] || die "NFS source must look like SERVER:/EXPORT"
+    local opts="rw,_netdev,nofail,x-systemd.mount-timeout=30s"
+    [ -n "${NFS_VERS}" ] && opts="nfsvers=${NFS_VERS},${opts}"
+    write_fstab_entry "${SOURCE}" "nfs" "${opts}" "0"
+    mount_data
+}
+
+setup_smb() {
+    [ -n "${SOURCE}" ] || die "--source //SERVER/SHARE is required for SMB"
+    [[ "${SOURCE}" =~ ^//[^/[:space:]]+/[^[:space:]]+ ]] || die "SMB source must look like //SERVER/SHARE"
+    local uid gid cred opts
+    uid="$(retronas_uid)"
+    gid="$(retronas_gid)"
+    mkdir -p "${CONF_DIR}"
+    cred="${CONF_DIR}/smb-credentials"
+    if [ "${DRY_RUN}" -eq 0 ]; then
+        if [ -n "${SMB_USER}" ]; then
+            {
+                echo "username=${SMB_USER}"
+                if [ -n "${SMB_PASS_FILE}" ]; then
+                    printf 'password=%s\n' "$(head -n1 "${SMB_PASS_FILE}")"
+                fi
+            } > "${cred}"
+        else
+            echo "guest" > "${cred}"
+        fi
+        chmod 0600 "${cred}"
+    else
+        log "DRY-RUN: write SMB credentials to ${cred}"
+    fi
+    opts="credentials=/etc/retronas-os/smb-credentials,uid=${uid},gid=${gid},file_mode=0664,dir_mode=0775,_netdev,nofail,x-systemd.mount-timeout=30s"
+    [ -z "${SMB_USER}" ] && opts="guest,${opts}"
+    [ -n "${SMB_VERS}" ] && opts="vers=${SMB_VERS},${opts}"
+    write_fstab_entry "${SOURCE}" "cifs" "${opts}" "0"
+    mount_data
+}
+
+setup_virtiofs() {
+    [ -n "${SOURCE}" ] || die "--source TAG is required for virtiofs"
+    [[ "${SOURCE}" =~ ^[A-Za-z0-9_.-]+$ ]] || die "virtiofs tag contains invalid characters"
+    write_fstab_entry "${SOURCE}" "virtiofs" "rw,_netdev,nofail,x-systemd.mount-timeout=30s" "0"
+    mount_data
+}
+
+setup_none() {
+    mkdir -p "${DATA_DIR}"
+    log "Leaving ${MOUNTPOINT} on the OS disk"
+}
+
+# ---------- checks ----------
+
+fstab_data_line() {
+    [ -f "${FSTAB}" ] || return 0
+    awk -v mp="${MOUNTPOINT}" '$1 !~ /^#/ && $2 == mp { print; exit }' "${FSTAB}"
+}
+
+check_loop() {
+    if [ -n "${RETRONAS_OS_LOOP_AVAILABLE:-}" ]; then
+        [ "${RETRONAS_OS_LOOP_AVAILABLE}" = "1" ] && return 0
+        return 1
+    fi
+    [ -e /dev/loop-control ] && return 0
+    grep -qw loop /proc/modules 2>/dev/null && return 0
+    modprobe -n loop >/dev/null 2>&1 && return 0
+    return 1
+}
+
+check_ownership() {
+    local uid gid owner_uid owner_gid fstype
+    uid="$(retronas_uid)"
+    gid="$(retronas_gid)"
+    log "retronas user UID:GID = ${uid}:${gid}"
+    if [ ! -d "${DATA_DIR}" ]; then
+        warn "${MOUNTPOINT} does not exist yet"
+        return 0
+    fi
+    owner_uid="$(stat -c %u "${DATA_DIR}")"
+    owner_gid="$(stat -c %g "${DATA_DIR}")"
+    fstype="$(findmnt -n -o FSTYPE --target "${DATA_DIR}" 2>/dev/null || echo unknown)"
+    log "${MOUNTPOINT} owner UID:GID = ${owner_uid}:${owner_gid} (filesystem: ${fstype})"
+    if [ "${owner_uid}" != "${uid}" ] || [ "${owner_gid}" != "${gid}" ]; then
+        warn "${MOUNTPOINT} is owned by ${owner_uid}:${owner_gid}, expected ${uid}:${gid}."
+        case "${fstype}" in
+            nfs|nfs4)
+                warn "For TrueNAS NFSv4 ACL datasets, export with mapall user/group ${uid}:${gid}, or attach a VirtIO zvol instead." ;;
+            cifs|smb3)
+                warn "Add uid=${uid},gid=${gid} to the CIFS mount options." ;;
+            *)
+                if [ "${FIX_PERMS}" -eq 1 ]; then
+                    log "Fixing ownership of ${MOUNTPOINT}"
+                    run chown "${uid}:${gid}" "${DATA_DIR}"
+                else
+                    warn "Run with --fix-perms to chown a local ${MOUNTPOINT}."
+                fi ;;
+        esac
+    else
+        log "Ownership OK"
+    fi
+}
+
+check_fat_tools() {
+    local t missing=0
+    if check_loop; then
+        log "loop device support: OK"
+    else
+        warn "loop device support not available (needed for DOS FAT images)"
+    fi
+    for t in mkfs.fat mcopy mdir; do
+        if PATH="${PATH}:/usr/sbin:/sbin" command -v "${t}" >/dev/null 2>&1; then
+            log "${t}: OK"
+        else
+            warn "${t} not found (install dosfstools and mtools)"
+            missing=1
+        fi
+    done
+    [ "${missing}" -eq 0 ] || true
+    log "DOS FAT image mount example: mount -o loop,uid=$(retronas_uid),gid=$(retronas_gid),umask=0002 etherdfs.img ${MOUNTPOINT}/dos"
+    log "Tip: loop-mount DOS FAT images inside this VM; do not re-export a host-mounted FAT image over NFS."
+}
+
+check_fstab() {
+    local line fstype opts
+    line="$(fstab_data_line)"
+    if [ -z "${line}" ]; then
+        log "fstab: no ${MOUNTPOINT} entry (data lives on the OS disk)"
+        return 0
+    fi
+    log "fstab: ${line}"
+    fstype="$(awk '{print $3}' <<< "${line}")"
+    opts="$(awk '{print $4}' <<< "${line}")"
+    if [[ ",${opts}," != *",nofail,"* ]]; then
+        warn "${MOUNTPOINT} fstab entry lacks 'nofail'; a missing NAS would block boot."
+        if [ "${FIX_PERMS}" -eq 1 ] || [ "${ASSUME_YES}" -eq 1 ]; then
+            add_mount_option nofail
+        fi
+    fi
+    case "${fstype}" in
+        nfs|nfs4|cifs|smb3|virtiofs|9p)
+            if [[ ",${opts}," != *",_netdev,"* ]]; then
+                warn "network mount ${MOUNTPOINT} lacks '_netdev'."
+                if [ "${FIX_PERMS}" -eq 1 ] || [ "${ASSUME_YES}" -eq 1 ]; then
+                    add_mount_option _netdev
+                fi
+            fi ;;
+    esac
+}
+
+add_mount_option() {
+    local opt="$1"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        log "DRY-RUN: add '${opt}' to ${MOUNTPOINT} mount options"
+        return 0
+    fi
+    awk -v mp="${MOUNTPOINT}" -v opt="${opt}" '
+        $1 !~ /^#/ && $2 == mp && index("," $4 ",", "," opt ",") == 0 { $4 = $4 "," opt }
+        { print }
+    ' "${FSTAB}" > "${FSTAB}.tmp"
+    mv "${FSTAB}.tmp" "${FSTAB}"
+    log "Added '${opt}' to ${MOUNTPOINT} mount options"
+}
+
+check_vars() {
+    local p
+    [ -f "${VARS}" ] || return 0
+    p="$(awk -F': *' '/^retronas_path:/{gsub(/"/, "", $2); print $2; exit}' "${VARS}")"
+    if [ -n "${p}" ] && [ "${p}" != "${MOUNTPOINT}" ]; then
+        warn "RetroNAS retronas_path is '${p}', appliance expects ${MOUNTPOINT}"
+    fi
+}
+
+do_check() {
+    log "RetroNAS appliance storage check"
+    check_ownership
+    check_fstab
+    check_fat_tools
+    check_vars
+    if [ "${WARNINGS}" -eq 0 ]; then
+        log "Result: OK"
+    else
+        log "Result: ${WARNINGS} warning(s)"
+    fi
+    return 0
+}
+
+main() {
+    parse_args "$@"
+    if [ "${ACTION}" = "check" ]; then
+        set_ids
+        do_check
+        exit 0
+    fi
+    if [ "$(id -u)" -ne 0 ] && ! in_sandbox && [ "${DRY_RUN}" -eq 0 ]; then
+        die "run as root (sudo retronas-storage-setup ...)"
+    fi
+    set_ids
+    if [ -z "${TYPE}" ]; then
+        if [ -n "$(detect_secondary_disk || true)" ]; then TYPE="disk"; else TYPE="none"; fi
+    fi
+    case "${TYPE}" in
+        disk) setup_disk ;;
+        nfs) setup_nfs ;;
+        smb) setup_smb ;;
+        virtiofs) setup_virtiofs ;;
+        none) setup_none ;;
+    esac
+    mkdir -p "${STATE_DIR}"
+    if [ "${DRY_RUN}" -eq 0 ]; then
+        echo "${TYPE}" > "${STATE_DIR}/storage.type"
+    fi
+    do_check
+}
+
+main "$@"

@@ -1,0 +1,526 @@
+#!/bin/bash
+# RetroNAS appliance first-boot setup wizard.
+#
+# Interactive dialog/CLI TUI on the console or over SSH, or fully
+# non-interactive via flags (also used by cloud-init user-data).
+#
+# Steps:
+#   1. hostname, timezone, retronas password and/or SSH keys
+#   2. attach /data/retronas (disk, NFS, SMB, virtiofs, or none)
+#   3. choose a starter bundle from profiles/*.json and install it
+#   4. optionally install Docker for Docker-backed modules
+#
+# Sandbox testing: RETRONAS_OS_ROOT prefixes system paths and skips real
+# system changes; RETRONAS_OS_PROFILES overrides the bundle directory.
+set -euo pipefail
+
+ROOT="${RETRONAS_OS_ROOT:-}"
+STATE_DIR="${ROOT}/var/lib/retronas-os"
+DONE_FILE="${STATE_DIR}/firstboot.done"
+CONF_DIR="${ROOT}/etc/retronas-os"
+STORAGE_HELPER="${RETRONAS_OS_STORAGE_HELPER:-}"
+
+if [ -z "${STORAGE_HELPER}" ]; then
+    if [ -x /usr/local/sbin/retronas-storage-setup ]; then
+        STORAGE_HELPER=/usr/local/sbin/retronas-storage-setup
+    else
+        STORAGE_HELPER="$(dirname "$(readlink -f "$0")")/retronas-storage-setup"
+    fi
+fi
+
+PROFILES_DIR="${RETRONAS_OS_PROFILES:-}"
+if [ -z "${PROFILES_DIR}" ]; then
+    if [ -d /usr/share/retronas-os/profiles ]; then
+        PROFILES_DIR=/usr/share/retronas-os/profiles
+    else
+        here="$(dirname "$(readlink -f "$0")")"
+        if [ -d "${here}/../../share/retronas-os/profiles" ]; then
+            PROFILES_DIR="${here}/../../share/retronas-os/profiles"
+        else
+            # Running from a source checkout: mkosi.extra/usr/local/sbin -> repo root.
+            PROFILES_DIR="${here}/../../../../profiles"
+        fi
+    fi
+fi
+
+NON_INTERACTIVE=0
+FROM_SERVICE=0
+DRY_RUN=0
+FORCE=0
+LIST_PROFILES=0
+SHOW_STATUS=0
+HOSTNAME_WANT=""
+TIMEZONE_WANT=""
+PASSWORD=""
+PASSWORD_FILE=""
+SSH_KEYS=()
+STORAGE_TYPE=""
+STORAGE_DISK=""
+STORAGE_SOURCE=""
+NFS_VERS=""
+SMB_USER=""
+SMB_PASS_FILE=""
+UID_WANT=""
+GID_WANT=""
+PROFILE=""
+INSTALL_DOCKER=0
+LAUNCH_MENU=0
+
+log()  { printf '%s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'USAGE'
+Usage: retronas-firstboot [options]
+
+RetroNAS Appliance OS first-boot setup. Run without options for the interactive
+wizard (dialog on a terminal, plain prompts otherwise).
+
+Modes:
+  --non-interactive       Apply the options below without prompting
+  --dry-run               Show what would be done; change nothing
+  --force                 Run again even if first-boot setup already completed
+  --list-profiles         List starter bundles and exit
+  --status                Show whether first-boot setup has completed
+  --from-service          Internal: called by retronas-firstboot.service
+
+Account and system:
+  --hostname NAME         Set the hostname (mDNS name becomes NAME.local)
+  --timezone TZ           Set the timezone, e.g. America/New_York
+  --password PASS         Set the retronas password (prefer --password-file)
+  --password-file FILE    Read the retronas password from FILE
+  --ssh-key KEY           Add an authorized SSH public key (repeatable)
+  --ssh-key-file FILE     Add authorized SSH public keys from FILE
+
+Storage (/data/retronas):
+  --storage TYPE          disk | nfs | smb | virtiofs | none
+  --disk DEVICE           Secondary disk for --storage disk
+  --source SOURCE         nfs SERVER:/EXPORT, smb //SERVER/SHARE, virtiofs TAG
+  --nfs-version 3|4       NFS version
+  --smb-user USER         SMB username
+  --smb-password-file F   SMB password file
+  --uid N --gid N         retronas UID/GID to match the NAS dataset
+
+Software:
+  --profile ID            Starter bundle: console-essentials, classic-mac-appletalk,
+                          dos-win9x-beigeboot, all-in-one, custom
+  --install-docker        Install Docker Engine now (only needed for Docker-backed
+                          modules such as local SearXNG/LiteLLM AI lookup or RomM)
+  --launch-menu           Open the RetroNAS menu at the end (custom bundle)
+
+  -h, --help              Show this help
+USAGE
+}
+
+in_sandbox() { [ -n "${ROOT}" ]; }
+
+run() {
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        printf 'DRY-RUN:'
+        printf ' %q' "$@"
+        printf '\n'
+        return 0
+    fi
+    if in_sandbox; then
+        printf 'SANDBOX:'
+        printf ' %q' "$@"
+        printf '\n'
+        return 0
+    fi
+    "$@"
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --non-interactive|--yes|-y) NON_INTERACTIVE=1 ;;
+            --interactive) NON_INTERACTIVE=0 ;;
+            --from-service) FROM_SERVICE=1 ;;
+            --dry-run) DRY_RUN=1 ;;
+            --force) FORCE=1 ;;
+            --list-profiles) LIST_PROFILES=1 ;;
+            --status) SHOW_STATUS=1 ;;
+            --hostname) HOSTNAME_WANT="${2:-}"; shift ;;
+            --timezone) TIMEZONE_WANT="${2:-}"; shift ;;
+            --password) PASSWORD="${2:-}"; shift ;;
+            --password-file) PASSWORD_FILE="${2:-}"; shift ;;
+            --ssh-key) SSH_KEYS+=("${2:-}"); shift ;;
+            --ssh-key-file)
+                [ -r "${2:-}" ] || die "SSH key file not found: ${2:-}"
+                while IFS= read -r k; do [ -n "${k}" ] && SSH_KEYS+=("${k}"); done < "$2"
+                shift ;;
+            --storage) STORAGE_TYPE="${2:-}"; shift ;;
+            --disk) STORAGE_DISK="${2:-}"; shift ;;
+            --source) STORAGE_SOURCE="${2:-}"; shift ;;
+            --nfs-version) NFS_VERS="${2:-}"; shift ;;
+            --smb-user) SMB_USER="${2:-}"; shift ;;
+            --smb-password-file) SMB_PASS_FILE="${2:-}"; shift ;;
+            --uid) UID_WANT="${2:-}"; shift ;;
+            --gid) GID_WANT="${2:-}"; shift ;;
+            --profile) PROFILE="${2:-}"; shift ;;
+            --install-docker) INSTALL_DOCKER=1 ;;
+            --launch-menu) LAUNCH_MENU=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) usage >&2; die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    if [ -n "${PASSWORD_FILE}" ]; then
+        [ -r "${PASSWORD_FILE}" ] || die "password file not found: ${PASSWORD_FILE}"
+        PASSWORD="$(head -n1 "${PASSWORD_FILE}")"
+    fi
+    case "${STORAGE_TYPE}" in
+        ""|disk|nfs|smb|virtiofs|none) ;;
+        *) die "invalid --storage '${STORAGE_TYPE}'" ;;
+    esac
+    if [ -n "${HOSTNAME_WANT}" ] && ! [[ "${HOSTNAME_WANT}" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
+        die "invalid hostname '${HOSTNAME_WANT}'"
+    fi
+}
+
+# ---------- profiles ----------
+
+profile_ids() {
+    local f
+    for f in "${PROFILES_DIR}"/*.json; do
+        [ -f "${f}" ] || continue
+        [ "$(basename "${f}")" = "schema.json" ] && continue
+        jq -r '.id' "${f}"
+    done
+}
+
+profile_file() {
+    local id="$1" f
+    for f in "${PROFILES_DIR}"/*.json; do
+        [ -f "${f}" ] || continue
+        if [ "$(jq -r '.id' "${f}")" = "${id}" ]; then echo "${f}"; return 0; fi
+    done
+    return 1
+}
+
+list_profiles() {
+    local id f
+    for id in $(profile_ids); do
+        f="$(profile_file "${id}")"
+        printf '%-24s %s\n' "${id}" "$(jq -r '.name' "${f}")"
+        printf '%-24s %s\n' "" "$(jq -r '.description' "${f}")"
+    done
+}
+
+validate_profile() {
+    local id="$1"
+    profile_file "${id}" >/dev/null || die "unknown profile '${id}'. Available: $(profile_ids | tr '\n' ' ')"
+}
+
+# ---------- system changes ----------
+
+apply_hostname() {
+    [ -n "${HOSTNAME_WANT}" ] || return 0
+    log "Hostname: ${HOSTNAME_WANT}"
+    if in_sandbox || [ "${DRY_RUN}" -eq 1 ]; then
+        run hostnamectl set-hostname "${HOSTNAME_WANT}"
+        if [ "${DRY_RUN}" -eq 0 ]; then echo "${HOSTNAME_WANT}" > "${ROOT}/etc/hostname"; fi
+        return 0
+    fi
+    hostnamectl set-hostname "${HOSTNAME_WANT}"
+    if grep -q '^127\.0\.1\.1' /etc/hosts; then
+        sed -i "s/^127\.0\.1\.1.*/127.0.1.1\t${HOSTNAME_WANT}/" /etc/hosts
+    else
+        printf '127.0.1.1\t%s\n' "${HOSTNAME_WANT}" >> /etc/hosts
+    fi
+    systemctl restart avahi-daemon.service 2>/dev/null || true
+}
+
+apply_timezone() {
+    [ -n "${TIMEZONE_WANT}" ] || return 0
+    if ! in_sandbox && [ ! -f "/usr/share/zoneinfo/${TIMEZONE_WANT}" ]; then
+        die "unknown timezone '${TIMEZONE_WANT}'"
+    fi
+    log "Timezone: ${TIMEZONE_WANT}"
+    if in_sandbox || [ "${DRY_RUN}" -eq 1 ]; then
+        run timedatectl set-timezone "${TIMEZONE_WANT}"
+        return 0
+    fi
+    timedatectl set-timezone "${TIMEZONE_WANT}"
+}
+
+apply_password() {
+    [ -n "${PASSWORD}" ] || return 0
+    log "Setting password for retronas"
+    if [ "${DRY_RUN}" -eq 1 ] || in_sandbox; then
+        log "DRY-RUN: chpasswd for retronas"
+        return 0
+    fi
+    printf 'retronas:%s\n' "${PASSWORD}" | chpasswd
+    passwd --unlock retronas >/dev/null || true
+}
+
+apply_ssh_keys() {
+    [ "${#SSH_KEYS[@]}" -gt 0 ] || return 0
+    local home ak k
+    home="${ROOT}/home/retronas"
+    ak="${home}/.ssh/authorized_keys"
+    log "Adding ${#SSH_KEYS[@]} SSH key(s) for retronas"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        log "DRY-RUN: append keys to ${ak}"
+        return 0
+    fi
+    install -d -m 0700 "${home}/.ssh"
+    touch "${ak}"
+    for k in "${SSH_KEYS[@]}"; do
+        [[ "${k}" =~ ^(ssh-|ecdsa-|sk-) ]] || die "not an SSH public key: ${k:0:20}..."
+        grep -qxF "${k}" "${ak}" || printf '%s\n' "${k}" >> "${ak}"
+    done
+    chmod 0600 "${ak}"
+    in_sandbox || chown -R retronas:retronas "${home}/.ssh"
+}
+
+apply_storage() {
+    local args=()
+    [ -n "${STORAGE_TYPE}" ] && args+=(--type "${STORAGE_TYPE}")
+    [ -n "${STORAGE_DISK}" ] && args+=(--disk "${STORAGE_DISK}")
+    [ -n "${STORAGE_SOURCE}" ] && args+=(--source "${STORAGE_SOURCE}")
+    [ -n "${NFS_VERS}" ] && args+=(--nfs-version "${NFS_VERS}")
+    [ -n "${SMB_USER}" ] && args+=(--smb-user "${SMB_USER}")
+    [ -n "${SMB_PASS_FILE}" ] && args+=(--smb-password-file "${SMB_PASS_FILE}")
+    [ -n "${UID_WANT}" ] && args+=(--uid "${UID_WANT}")
+    [ -n "${GID_WANT}" ] && args+=(--gid "${GID_WANT}")
+    [ "${DRY_RUN}" -eq 1 ] && args+=(--dry-run)
+    args+=(--yes)
+    if [ -z "${STORAGE_TYPE}" ] && [ -z "${UID_WANT}${GID_WANT}" ]; then
+        log "Storage: unchanged"
+        return 0
+    fi
+    log "Storage: ${STORAGE_TYPE:-keep}"
+    RETRONAS_OS_ROOT="${ROOT}" "${STORAGE_HELPER}" "${args[@]}"
+}
+
+install_docker() {
+    [ "${INSTALL_DOCKER}" -eq 1 ] || return 0
+    log "Installing Docker Engine (on demand)"
+    if command -v docker >/dev/null 2>&1; then
+        log "Docker already installed"
+        return 0
+    fi
+    run apt-get update
+    run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-cli docker-compose || \
+        run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io
+    run systemctl enable --now docker.service || true
+}
+
+apply_profile() {
+    local id="${PROFILE:-custom}" f modules m runner
+    validate_profile "${id}"
+    f="$(profile_file "${id}")"
+    log "Starter bundle: ${id} ($(jq -r '.name' "${f}"))"
+    if [ "$(jq -r '.docker' "${f}")" = "true" ]; then
+        INSTALL_DOCKER=1
+    fi
+    install_docker
+    modules="$(jq -r '.modules[]' "${f}")"
+    runner="${ROOT}/opt/retronas/lib/ansible_runner.sh"
+    if [ -z "${modules}" ]; then
+        log "No modules installed automatically. Run 'retronas' to choose modules from the menu."
+        return 0
+    fi
+    mkdir -p "${STATE_DIR}"
+    for m in ${modules}; do
+        if [ -f "${ROOT}/opt/retronas/retronas.sh" ] && [ ! -f "${ROOT}/opt/retronas/ansible/install_${m}.yml" ]; then
+            warn "module '${m}' has no playbook in /opt/retronas; skipping"
+            continue
+        fi
+        log "Installing module: ${m}"
+        if [ "${DRY_RUN}" -eq 1 ] || in_sandbox; then
+            log "DRY-RUN: ${runner} ${m}"
+            printf '%s\n' "${m}" >> "${STATE_DIR}/installed-modules.dryrun"
+            continue
+        fi
+        if ! bash "${runner}" "${m}"; then
+            warn "module '${m}' failed to install; continue with the RetroNAS menu later"
+            printf '%s\n' "${m}" >> "${STATE_DIR}/failed-modules"
+        fi
+    done
+}
+
+mark_done() {
+    mkdir -p "${STATE_DIR}" "${CONF_DIR}"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        log "DRY-RUN: mark first-boot complete"
+        return 0
+    fi
+    {
+        echo "completed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "profile=${PROFILE:-custom}"
+        echo "storage=${STORAGE_TYPE:-unchanged}"
+    } > "${DONE_FILE}"
+    if ! in_sandbox && [ -x /usr/local/sbin/retronas-banner ]; then
+        /usr/local/sbin/retronas-banner || true
+    fi
+}
+
+# ---------- interactive ----------
+
+USE_DIALOG=0
+have_dialog() {
+    [ -t 0 ] && [ -t 1 ] && command -v dialog >/dev/null 2>&1
+}
+
+ask() {
+    # ask <prompt> <default> -> stdout
+    local prompt="$1" def="${2:-}" ans
+    if [ "${USE_DIALOG}" -eq 1 ]; then
+        ans="$(dialog --stdout --inputbox "${prompt}" 10 70 "${def}" || true)"
+    else
+        read -r -p "${prompt} [${def}]: " ans || true
+    fi
+    [ -n "${ans}" ] || ans="${def}"
+    printf '%s' "${ans}"
+}
+
+ask_secret() {
+    local prompt="$1" a b
+    while true; do
+        if [ "${USE_DIALOG}" -eq 1 ]; then
+            a="$(dialog --stdout --passwordbox "${prompt}" 10 70 || true)"
+            b="$(dialog --stdout --passwordbox "Confirm password" 10 70 || true)"
+        else
+            read -r -s -p "${prompt}: " a || true; echo
+            read -r -s -p "Confirm password: " b || true; echo
+        fi
+        if [ "${a}" = "${b}" ]; then printf '%s' "${a}"; return 0; fi
+        echo "Passwords do not match, try again." >&2
+    done
+}
+
+choose() {
+    # choose <title> <tag> <desc> ... -> tag
+    local title="$1" ans
+    shift
+    if [ "${USE_DIALOG}" -eq 1 ]; then
+        dialog --stdout --menu "${title}" 20 76 10 "$@" || true
+        return 0
+    fi
+    echo "${title}" >&2
+    local i=1 tags=()
+    while [ $# -gt 0 ]; do
+        printf '  %d) %-22s %s\n' "${i}" "$1" "$2" >&2
+        tags+=("$1")
+        shift 2
+        i=$((i + 1))
+    done
+    read -r -p "Choice [1]: " ans || true
+    [ -n "${ans}" ] || ans=1
+    if [[ "${ans}" =~ ^[0-9]+$ ]] && [ "${ans}" -ge 1 ] && [ "${ans}" -le "${#tags[@]}" ]; then
+        printf '%s' "${tags[$((ans - 1))]}"
+    else
+        printf '%s' "${ans}"
+    fi
+}
+
+yesno() {
+    local prompt="$1" ans
+    if [ "${USE_DIALOG}" -eq 1 ]; then
+        dialog --yesno "${prompt}" 8 70 && return 0
+        return 1
+    fi
+    read -r -p "${prompt} [y/N]: " ans || true
+    [[ "${ans}" =~ ^[Yy] ]]
+}
+
+interactive() {
+    if have_dialog; then USE_DIALOG=1; fi
+    log "Welcome to RetroNAS Appliance OS setup"
+    [ -n "${HOSTNAME_WANT}" ] || HOSTNAME_WANT="$(ask 'Hostname' "$(cat "${ROOT}/etc/hostname" 2>/dev/null || echo retronas)")"
+    [ -n "${TIMEZONE_WANT}" ] || TIMEZONE_WANT="$(ask 'Timezone' 'America/New_York')"
+    if [ -z "${PASSWORD}" ]; then
+        PASSWORD="$(ask_secret 'Password for the retronas user (blank keeps it unchanged)')"
+    fi
+    if [ "${#SSH_KEYS[@]}" -eq 0 ]; then
+        local k
+        k="$(ask 'SSH public key for retronas (optional)' '')"
+        [ -n "${k}" ] && SSH_KEYS+=("${k}")
+    fi
+    if [ -z "${STORAGE_TYPE}" ]; then
+        STORAGE_TYPE="$(choose 'Where should /data/retronas live?' \
+            disk 'Secondary virtual disk or internal disk' \
+            nfs 'NFS share (TrueNAS, Synology, Unraid)' \
+            smb 'SMB/CIFS share' \
+            virtiofs 'virtiofs share (KVM, Unraid)' \
+            none 'Keep it on the OS disk')"
+    fi
+    case "${STORAGE_TYPE}" in
+        disk) [ -n "${STORAGE_DISK}" ] || STORAGE_DISK="$(ask 'Disk device (blank = auto-detect)' '')" ;;
+        nfs) [ -n "${STORAGE_SOURCE}" ] || STORAGE_SOURCE="$(ask 'NFS export (SERVER:/EXPORT)' '')" ;;
+        smb)
+            [ -n "${STORAGE_SOURCE}" ] || STORAGE_SOURCE="$(ask 'SMB share (//SERVER/SHARE)' '')"
+            [ -n "${SMB_USER}" ] || SMB_USER="$(ask 'SMB username (blank = guest)' '')" ;;
+        virtiofs) [ -n "${STORAGE_SOURCE}" ] || STORAGE_SOURCE="$(ask 'virtiofs tag' 'retronas')" ;;
+    esac
+    if [ -z "${UID_WANT}" ] && yesno 'Change the retronas UID/GID to match a NAS dataset (e.g. TrueNAS 1000:3000)?'; then
+        UID_WANT="$(ask 'retronas UID' '1000')"
+        GID_WANT="$(ask 'retronas GID' '1000')"
+    fi
+    if [ -z "${PROFILE}" ]; then
+        local items=() id f
+        for id in $(profile_ids); do
+            f="$(profile_file "${id}")"
+            items+=("${id}" "$(jq -r '.name' "${f}")")
+        done
+        PROFILE="$(choose 'Choose a starter bundle' "${items[@]}")"
+    fi
+    if [ "${INSTALL_DOCKER}" -eq 0 ] && yesno 'Install Docker now? Only needed for Docker-backed modules such as local SearXNG/LiteLLM AI lookup or standalone RomM.'; then
+        INSTALL_DOCKER=1
+    fi
+    [ "${USE_DIALOG}" -eq 1 ] && clear || true
+}
+
+main() {
+    parse_args "$@"
+
+    if [ "${LIST_PROFILES}" -eq 1 ]; then list_profiles; exit 0; fi
+    if [ "${SHOW_STATUS}" -eq 1 ]; then
+        if [ -f "${DONE_FILE}" ]; then cat "${DONE_FILE}"; else echo "first-boot setup not completed"; fi
+        exit 0
+    fi
+
+    if [ -f "${DONE_FILE}" ] && [ "${FORCE}" -eq 0 ]; then
+        if [ "${FROM_SERVICE}" -eq 1 ]; then exit 0; fi
+        log "First-boot setup already completed. Use --force to run it again."
+        exit 0
+    fi
+
+    if [ "$(id -u)" -ne 0 ] && ! in_sandbox && [ "${DRY_RUN}" -eq 0 ]; then
+        die "run as root (sudo retronas-firstboot)"
+    fi
+
+    # Started by systemd on tty1: cloud-init may already have provisioned us.
+    if [ "${FROM_SERVICE}" -eq 1 ] && [ -f "${STATE_DIR}/cloud-init.done" ]; then
+        exit 0
+    fi
+
+    if [ "${NON_INTERACTIVE}" -eq 0 ]; then
+        if [ ! -t 0 ] && [ "${FROM_SERVICE}" -eq 0 ]; then
+            die "no terminal available; use --non-interactive with options"
+        fi
+        interactive
+    fi
+
+    [ -z "${PROFILE}" ] || validate_profile "${PROFILE}"
+
+    apply_hostname
+    apply_timezone
+    apply_password
+    apply_ssh_keys
+    apply_storage
+    apply_profile
+    mark_done
+
+    log "RetroNAS Appliance OS setup finished."
+    log "Open the RetroNAS menu any time with: retronas"
+    if [ "${LAUNCH_MENU}" -eq 1 ] && [ "${DRY_RUN}" -eq 0 ] && ! in_sandbox; then
+        /opt/retronas/retronas.sh || true
+    fi
+}
+
+main "$@"

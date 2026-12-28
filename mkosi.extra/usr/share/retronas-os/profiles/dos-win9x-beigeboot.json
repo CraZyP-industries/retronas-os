@@ -1,0 +1,16 @@
+{
+  "id": "dos-win9x-beigeboot",
+  "name": "DOS/Win9x + BeigeBoot",
+  "description": "DOS/Win3x/Win9x Update Hubs, Install Hub + NetBoot Matrix, DOS FAT disk images, EtherDFS, and the BeigeBoot share.",
+  "modules": [
+    "samba",
+    "legacy_os_updates",
+    "legacy_winupdate",
+    "install_hub",
+    "dos_fat_image",
+    "etherdfs",
+    "beigeboot"
+  ],
+  "docker": false,
+  "custom_menu": false
+}

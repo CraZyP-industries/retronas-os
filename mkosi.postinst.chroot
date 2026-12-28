@@ -1,0 +1,142 @@
+#!/bin/bash
+# mkosi post-install script: runs inside the image after packages are installed
+# and mkosi.extra/ has been copied in.
+#
+#  - creates the retronas user/group (UID/GID 1000 by default)
+#  - pre-stages crazyp83/retronas (testing branch) in /opt/retronas
+#  - enables base services, masks ModemManager and bloat
+#  - leaves every RetroNAS service off until first boot selects a bundle
+set -euo pipefail
+
+RETRONAS_REPO="${RETRONAS_REPO:-https://github.com/crazyp83/retronas.git}"
+RETRONAS_BRANCH="${RETRONAS_BRANCH:-testing}"
+RETRONAS_UID="${RETRONAS_UID:-1000}"
+RETRONAS_GID="${RETRONAS_GID:-1000}"
+
+echo "==> retronas-os postinst: users"
+if ! getent group retronas >/dev/null; then
+    groupadd --system=no --gid "${RETRONAS_GID}" retronas 2>/dev/null || groupadd retronas
+fi
+if ! id retronas >/dev/null 2>&1; then
+    useradd --uid "${RETRONAS_UID}" --gid retronas --create-home --shell /bin/bash \
+        --comment "RetroNAS appliance user" retronas
+fi
+# Lock passwords until the first-boot wizard (or cloud-init) sets one.
+passwd --lock retronas >/dev/null
+passwd --lock root >/dev/null
+usermod --append --groups sudo retronas
+install -d -m 0750 /etc/sudoers.d
+cat > /etc/sudoers.d/retronas <<'EOF'
+# RetroNAS appliance: the retronas user administers the box with sudo.
+retronas ALL=(ALL) ALL
+EOF
+chmod 0440 /etc/sudoers.d/retronas
+
+echo "==> retronas-os postinst: staging crazyp83/retronas (${RETRONAS_BRANCH})"
+if [ ! -d /opt/retronas/.git ]; then
+    rm -rf /opt/retronas
+    for attempt in 1 2 3; do
+        if git clone --branch "${RETRONAS_BRANCH}" "${RETRONAS_REPO}" /opt/retronas; then
+            break
+        fi
+        echo "clone attempt ${attempt} failed" >&2
+        sleep 5
+    done
+fi
+if [ ! -x /opt/retronas/retronas.sh ]; then
+    echo "ERROR: /opt/retronas was not staged" >&2
+    exit 1
+fi
+git -C /opt/retronas config --global --add safe.directory /opt/retronas || true
+git config --system --add safe.directory /opt/retronas
+chmod a+x /opt/retronas/retronas.sh
+if [ -f /opt/retronas/dist/retronas ]; then
+    install -m 0755 /opt/retronas/dist/retronas /usr/local/bin/retronas
+else
+    printf '#!/bin/sh\nexec sudo -E /opt/retronas/retronas.sh "$@"\n' > /usr/local/bin/retronas
+    chmod 0755 /usr/local/bin/retronas
+fi
+if [ -f /opt/retronas/ansible/retronas_vars.yml.default ] && [ ! -f /opt/retronas/ansible/retronas_vars.yml ]; then
+    cp /opt/retronas/ansible/retronas_vars.yml.default /opt/retronas/ansible/retronas_vars.yml
+fi
+install -d -m 0755 /opt/retronas/etc /opt/retronas/log /opt/retronas/cache
+# Record the staged revision for the banner and support requests.
+{
+    echo "RETRONAS_REPO=${RETRONAS_REPO}"
+    echo "RETRONAS_BRANCH=${RETRONAS_BRANCH}"
+    echo "RETRONAS_COMMIT=$(git -C /opt/retronas rev-parse --short HEAD)"
+} > /etc/retronas-os-release.staged
+mv /etc/retronas-os-release.staged /usr/lib/retronas-os/staged-retronas
+chmod 0644 /usr/lib/retronas-os/staged-retronas
+
+echo "==> retronas-os postinst: data mount point"
+install -d -m 2775 /data/retronas
+chown retronas:retronas /data /data/retronas
+install -d -m 0755 /var/lib/retronas-os
+
+echo "==> retronas-os postinst: kernel modules"
+install -d -m 0755 /etc/modules-load.d
+cat > /etc/modules-load.d/retronas-os.conf <<'EOF'
+# AppleTalk (DDP) for Classic Mac OS networking. Debian 13 ships CONFIG_ATALK=m.
+appletalk
+# Loop devices for DOS FAT disk images (EtherDFS / mTCP NetDrive) on /data/retronas.
+loop
+EOF
+install -d -m 0755 /etc/modprobe.d
+cat > /etc/modprobe.d/retronas-os-blacklist.conf <<'EOF'
+# Headless appliance: no Bluetooth stack.
+blacklist bluetooth
+blacklist btusb
+EOF
+
+echo "==> retronas-os postinst: services"
+systemctl enable systemd-networkd.service systemd-resolved.service
+systemctl enable ssh.service
+systemctl enable avahi-daemon.service
+systemctl enable qemu-guest-agent.service || true
+systemctl enable systemd-repart.service || true
+systemctl enable retronas-banner.service retronas-banner.timer
+systemctl enable retronas-firstboot.service
+systemctl enable retronas-growroot.service
+# Serial console login for hypervisor serial consoles and smoke tests.
+systemctl enable serial-getty@ttyS0.service || true
+systemctl enable serial-getty@ttyAMA0.service || true
+
+# Do not block boot waiting for the network (faster cold boot).
+systemctl disable systemd-networkd-wait-online.service || true
+systemctl mask systemd-networkd-wait-online.service || true
+
+# ModemManager must never claim USB dial-in modems.
+systemctl mask ModemManager.service || true
+mm_status="$(dpkg-query -W -f='${Status}' modemmanager 2>/dev/null || true)"
+if [[ "${mm_status}" == *"install ok installed"* ]]; then
+    echo "ERROR: modemmanager is installed" >&2
+    exit 1
+fi
+
+# Guest agents only make sense under a hypervisor; keep them conditional.
+for unit in qemu-guest-agent.service open-vm-tools.service; do
+    if [ -f "/usr/lib/systemd/system/${unit}" ] && ! grep -q ConditionVirtualization "/usr/lib/systemd/system/${unit}"; then
+        install -d "/etc/systemd/system/${unit}.d"
+        printf '[Unit]\nConditionVirtualization=vm\n' > "/etc/systemd/system/${unit}.d/retronas-os-vm-only.conf"
+    fi
+done
+
+# Host keys are removed at finalize so each deployment gets unique keys.
+# Generate them on first boot before sshd starts.
+install -d -m 0755 /etc/systemd/system/ssh.service.d
+cat > /etc/systemd/system/ssh.service.d/retronas-os-hostkeys.conf <<'EOF'
+[Service]
+ExecStartPre=/usr/bin/ssh-keygen -A
+EOF
+
+echo "==> retronas-os postinst: ssh defaults"
+install -d -m 0755 /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/10-retronas-os.conf <<'EOF'
+# RetroNAS appliance SSH defaults.
+PermitRootLogin no
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+EOF
+
+echo "==> retronas-os postinst: done"

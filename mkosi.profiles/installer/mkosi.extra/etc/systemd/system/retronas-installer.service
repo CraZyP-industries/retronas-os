@@ -1,0 +1,18 @@
+[Unit]
+Description=RetroNAS Appliance OS bare-metal installer (live USB)
+After=systemd-user-sessions.service network.target live-config.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/retronas-baremetal-install
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

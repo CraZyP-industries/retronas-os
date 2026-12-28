@@ -1,0 +1,6 @@
+# Live installer: do not start the appliance first-boot wizard on tty1.
+# Presets run after postinst, so disabling the unit in postinst is not enough.
+disable retronas-firstboot.service
+disable retronas-growroot.service
+disable ssh.service
+disable ssh.socket

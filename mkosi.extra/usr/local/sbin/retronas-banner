@@ -1,0 +1,62 @@
+#!/bin/bash
+# Refresh the console banner (/etc/issue) with the current IPv4 address,
+# retronas.local, the SSH host key fingerprint, and first-boot instructions.
+set -euo pipefail
+
+ROOT="${RETRONAS_OS_ROOT:-}"
+ISSUE="${ROOT}/etc/issue"
+ISSUE_D="${ROOT}/etc/issue.d/retronas.issue"
+STATE_DIR="${ROOT}/var/lib/retronas-os"
+
+ipv4_list() {
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 -br addr show scope global 2>/dev/null \
+            | awk '{ for (i = 3; i <= NF; i++) { split($i, a, "/"); if (a[1] != "") printf "%s%s", (n++ ? ", " : ""), a[1] } }'
+    fi
+}
+
+fingerprint() {
+    local key
+    for key in "${ROOT}"/etc/ssh/ssh_host_ed25519_key.pub "${ROOT}"/etc/ssh/ssh_host_ecdsa_key.pub "${ROOT}"/etc/ssh/ssh_host_rsa_key.pub; do
+        if [ -f "${key}" ]; then
+            ssh-keygen -lf "${key}" 2>/dev/null | awk '{print $2 " (" $NF ")"}'
+            return 0
+        fi
+    done
+    echo "(generated on first SSH start)"
+}
+
+main() {
+    local ipv4 fp host staged firstboot
+    ipv4="$(ipv4_list || true)"
+    [ -n "${ipv4}" ] || ipv4="(waiting for DHCP)"
+    fp="$(fingerprint)"
+    host="$(cat "${ROOT}/etc/hostname" 2>/dev/null || echo retronas)"
+    staged=""
+    if [ -f "${ROOT}/usr/lib/retronas-os/staged-retronas" ]; then
+        staged="$(awk -F= '/^RETRONAS_COMMIT=/{print $2}' "${ROOT}/usr/lib/retronas-os/staged-retronas")"
+    fi
+    if [ -f "${STATE_DIR}/firstboot.done" ]; then
+        firstboot="Setup complete. Run 'retronas' to open the RetroNAS menu."
+    else
+        firstboot="First boot: the setup wizard runs on tty1, or run 'sudo retronas-firstboot'."
+    fi
+
+    mkdir -p "$(dirname "${ISSUE_D}")"
+    {
+        echo "RetroNAS Appliance OS - Debian 13 (trixie)${staged:+ - RetroNAS ${staged}}"
+        echo
+        echo "  Hostname : ${host}  (mDNS: ${host}.local)"
+        echo "  IPv4     : ${ipv4}"
+        echo "  SSH      : ssh retronas@${host}.local"
+        echo "  SSH key  : ${fp}"
+        echo "  Web      : ROM Manager http://${host}.local:8126 (after install)"
+        echo
+        echo "  ${firstboot}"
+        echo
+    } > "${ISSUE_D}.tmp"
+    mv "${ISSUE_D}.tmp" "${ISSUE_D}"
+    cp "${ISSUE_D}" "${ISSUE}"
+}
+
+main "$@"

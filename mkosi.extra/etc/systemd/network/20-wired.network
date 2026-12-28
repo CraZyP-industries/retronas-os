@@ -1,0 +1,12 @@
+# DHCP on every wired Ethernet interface (predictable names, eth*, en*).
+[Match]
+Type=ether
+Kind=!*
+
+[Network]
+DHCP=yes
+MulticastDNS=yes
+IPv6AcceptRA=yes
+
+[DHCPv4]
+UseDomains=yes

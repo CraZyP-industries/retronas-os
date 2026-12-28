@@ -1,0 +1,5 @@
+RetroNAS Appliance OS - Debian 13 (trixie)
+
+  Booting... network details appear here once DHCP finishes.
+  First boot: the setup wizard starts on this console, or run
+  "sudo retronas-firstboot" over SSH as the retronas user.

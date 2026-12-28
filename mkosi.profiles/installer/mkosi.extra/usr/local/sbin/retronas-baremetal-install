@@ -1,0 +1,405 @@
+#!/bin/bash
+# retronas-baremetal-install - TUI installer for the RetroNAS Appliance OS live USB.
+#
+# Boots from the retronas-os-installer-amd64.iso USB stick, lists eligible
+# internal disks (never the live USB itself), asks for an explicit
+# confirmation, fetches retronas-os-amd64.raw.xz + SHA256SUMS from the latest
+# GitHub release (or a custom URL / local file on the USB for offline installs),
+# verifies the SHA-256 checksum, streams xz -dc | dd to the chosen disk,
+# syncs, and offers to reboot into the RetroNAS OS first-boot wizard.
+#
+# Test hooks:
+#   RETRONAS_INSTALLER_LSBLK_JSON   file with `lsblk -J` output to use instead of lsblk
+#   RETRONAS_INSTALLER_LIVE_DEVICE  device that holds the live USB (e.g. /dev/sdb)
+#   RETRONAS_INSTALLER_SEARCH_DIRS  colon-separated dirs to scan for offline images
+set -euo pipefail
+
+RELEASE_REPO="${RETRONAS_INSTALLER_REPO:-CraZyP-industries/retronas-os}"
+IMAGE_ARCH="${RETRONAS_INSTALLER_ARCH:-amd64}"
+IMAGE_NAME="retronas-os-${IMAGE_ARCH}.raw.xz"
+DEFAULT_URL="https://github.com/${RELEASE_REPO}/releases/latest/download/${IMAGE_NAME}"
+SUMS_NAME="SHA256SUMS"
+
+MODE="interactive"
+DRY_RUN=0
+ASSUME_YES=0
+TARGET=""
+SOURCE_KIND=""
+SOURCE_VALUE=""
+SUMS_VALUE=""
+WORKDIR=""
+REBOOT_AFTER=0
+
+log()  { printf '%s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<USAGE
+Usage: retronas-baremetal-install [options]
+
+Install RetroNAS Appliance OS onto an internal disk from the live USB.
+
+  --list-disks            List eligible target disks (live USB excluded) and exit
+  --disk DEVICE           Target disk, e.g. /dev/sda or /dev/nvme0n1
+  --latest                Use the latest GitHub release of ${RELEASE_REPO}
+  --url URL               Download the image from a custom URL (.raw.xz)
+  --image FILE            Use a local .raw.xz file (offline install from the USB)
+  --sha256sums FILE|URL   SHA256SUMS to verify against (default: next to the image)
+  --dry-run               Verify and print the plan without writing to any disk
+  --yes                   Skip the interactive confirmation (requires --disk)
+  --reboot                Reboot when finished (non-interactive)
+  -h, --help              Show this help
+USAGE
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --list-disks) MODE="list" ;;
+            --disk) TARGET="${2:-}"; shift ;;
+            --latest) SOURCE_KIND="url"; SOURCE_VALUE="${DEFAULT_URL}" ;;
+            --url) SOURCE_KIND="url"; SOURCE_VALUE="${2:-}"; shift ;;
+            --image) SOURCE_KIND="file"; SOURCE_VALUE="${2:-}"; shift ;;
+            --sha256sums) SUMS_VALUE="${2:-}"; shift ;;
+            --dry-run) DRY_RUN=1 ;;
+            --yes|-y) ASSUME_YES=1 ;;
+            --reboot) REBOOT_AFTER=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) usage >&2; die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    if [ -n "${SOURCE_VALUE}" ] && [ "${SOURCE_KIND}" = "file" ] && [ ! -f "${SOURCE_VALUE}" ]; then
+        die "image file not found: ${SOURCE_VALUE}"
+    fi
+}
+
+# ---------- disks ----------
+
+lsblk_json() {
+    if [ -n "${RETRONAS_INSTALLER_LSBLK_JSON:-}" ]; then
+        cat "${RETRONAS_INSTALLER_LSBLK_JSON}"
+    else
+        lsblk -J -b -o NAME,PATH,TYPE,SIZE,MODEL,TRAN,RM,HOTPLUG,MOUNTPOINTS 2>/dev/null \
+            || lsblk -J -b -o NAME,TYPE,SIZE,MODEL,RM,MOUNTPOINT
+    fi
+}
+
+parent_disk_of() {
+    # parent_disk_of <device path or /dev/xxxN> -> parent disk path
+    local dev="$1" pk
+    [ -n "${dev}" ] || return 0
+    dev="${dev#/dev/}"
+    if [ -n "${RETRONAS_INSTALLER_LSBLK_JSON:-}" ]; then
+        pk="$(jq -r --arg d "${dev}" '
+            .blockdevices[]
+            | select(.type == "disk")
+            | .name as $disk
+            | select(.name == $d or any((.children // [])[]?; .name == $d or any((.children // [])[]?; .name == $d)))
+            | $disk' "${RETRONAS_INSTALLER_LSBLK_JSON}" | head -n1)"
+    else
+        pk="$(lsblk -n -o PKNAME "/dev/${dev}" 2>/dev/null | head -n1 || true)"
+    fi
+    if [ -n "${pk}" ]; then
+        echo "/dev/${pk}"
+    else
+        echo "/dev/${dev}"
+    fi
+}
+
+live_device() {
+    # Whole disk that the live USB / installer medium booted from.
+    if [ -n "${RETRONAS_INSTALLER_LIVE_DEVICE:-}" ]; then
+        parent_disk_of "${RETRONAS_INSTALLER_LIVE_DEVICE}"
+        return 0
+    fi
+    local mp src
+    for mp in /run/live/medium /lib/live/mount/medium /cdrom /run/initramfs/live; do
+        src="$(findmnt -n -o SOURCE "${mp}" 2>/dev/null || true)"
+        if [ -n "${src}" ]; then
+            parent_disk_of "${src}"
+            return 0
+        fi
+    done
+    # Fall back: the disk holding the root filesystem of the live system.
+    src="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+    case "${src}" in
+        /dev/*) parent_disk_of "${src}" ;;
+    esac
+}
+
+eligible_disks() {
+    # Prints: PATH<TAB>SIZE<TAB>MODEL<TAB>TRAN  for each eligible disk.
+    local live
+    live="$(live_device || true)"
+    lsblk_json | jq -r --arg live "${live}" '
+        def kids: (.children // []) | map(kids) | add // [];
+        .blockdevices[]
+        | select(.type == "disk")
+        | (.path // ("/dev/" + .name)) as $p
+        | select($p != $live)
+        | select((.name | test("^(loop|sr|ram|zram|dm-|md|nbd)")) | not)
+        | [ $p,
+            ((.size // 0) | if type == "number" then (. / 1073741824 * 10 | floor / 10 | tostring) + "G" else tostring end),
+            ((.model // "") | gsub("^\\s+|\\s+$"; "") | if . == "" then "-" else . end),
+            (.tran // "-") ]
+        | @tsv'
+}
+
+list_disks() {
+    local live rows
+    live="$(live_device || true)"
+    rows="$(eligible_disks)"
+    log "Live boot device (excluded): ${live:-unknown}"
+    if [ -z "${rows}" ]; then
+        log "No eligible target disks found."
+        return 1
+    fi
+    printf '%-16s %-8s %-28s %s\n' "DEVICE" "SIZE" "MODEL" "BUS"
+    while IFS=$'\t' read -r path size model tran; do
+        printf '%-16s %-8s %-28s %s\n' "${path}" "${size}" "${model}" "${tran}"
+    done <<< "${rows}"
+}
+
+is_eligible() {
+    local want="$1"
+    eligible_disks | awk -F'\t' -v w="${want}" '$1 == w { found = 1 } END { exit !found }'
+}
+
+# ---------- sources ----------
+
+find_offline_images() {
+    local dirs d
+    dirs="${RETRONAS_INSTALLER_SEARCH_DIRS:-/run/live/medium:/lib/live/mount/medium:/cdrom:/media:/mnt:/run/media}"
+    IFS=':' read -r -a arr <<< "${dirs}"
+    for d in "${arr[@]}"; do
+        [ -d "${d}" ] || continue
+        find "${d}" -maxdepth 3 -type f -name 'retronas-os-*.raw.xz' 2>/dev/null || true
+    done | sort -u
+}
+
+fetch() {
+    # fetch <src> <dest>
+    local src="$1" dest="$2"
+    case "${src}" in
+        http://*|https://*)
+            curl --fail --location --retry 3 --silent --show-error --output "${dest}" "${src}" ;;
+        file://*) cp "${src#file://}" "${dest}" ;;
+        *) cp "${src}" "${dest}" ;;
+    esac
+}
+
+default_sums_for() {
+    local src="$1"
+    case "${src}" in
+        http://*|https://*) echo "${src%/*}/${SUMS_NAME}" ;;
+        *) echo "$(dirname "${src}")/${SUMS_NAME}" ;;
+    esac
+}
+
+expected_sha256() {
+    # expected_sha256 <sums file> <image basename>
+    awk -v n="$2" '{ f = $2; sub(/^\*/, "", f); sub(/^.*\//, "", f); if (f == n) { print $1; exit } }' "$1"
+}
+
+verify_sha256() {
+    # verify_sha256 <image file> <sums file> <image basename>
+    local img="$1" sums="$2" name="$3" want got
+    [ -f "${sums}" ] || die "SHA256SUMS not found: ${sums}"
+    want="$(expected_sha256 "${sums}" "${name}")"
+    [ -n "${want}" ] || die "${name} is not listed in ${sums}"
+    got="$(sha256sum "${img}" | awk '{print $1}')"
+    if [ "${want}" != "${got}" ]; then
+        printf 'SHA-256 mismatch for %s\n  expected %s\n  got      %s\n' "${name}" "${want}" "${got}" >&2
+        return 1
+    fi
+    log "SHA-256 OK: ${got}"
+}
+
+# ---------- interactive UI ----------
+
+USE_DIALOG=0
+
+ui_menu() {
+    local title="$1"
+    shift
+    if [ "${USE_DIALOG}" -eq 1 ]; then
+        dialog --stdout --menu "${title}" 20 76 10 "$@" || true
+        return 0
+    fi
+    echo "${title}" >&2
+    local i=1 tags=() ans
+    while [ $# -gt 0 ]; do
+        printf '  %d) %-28s %s\n' "${i}" "$1" "$2" >&2
+        tags+=("$1")
+        shift 2
+        i=$((i + 1))
+    done
+    read -r -p "Choice [1]: " ans || true
+    [ -n "${ans}" ] || ans=1
+    if [[ "${ans}" =~ ^[0-9]+$ ]] && [ "${ans}" -ge 1 ] && [ "${ans}" -le "${#tags[@]}" ]; then
+        printf '%s' "${tags[$((ans - 1))]}"
+    else
+        printf '%s' "${ans}"
+    fi
+}
+
+ui_input() {
+    local prompt="$1" ans
+    if [ "${USE_DIALOG}" -eq 1 ]; then
+        dialog --stdout --inputbox "${prompt}" 10 76 "" || true
+        return 0
+    fi
+    read -r -p "${prompt}: " ans || true
+    printf '%s' "${ans}"
+}
+
+pick_target() {
+    local rows items=() path size model tran
+    rows="$(eligible_disks)"
+    [ -n "${rows}" ] || die "no eligible target disks found (live USB is excluded)"
+    while IFS=$'\t' read -r path size model tran; do
+        items+=("${path}" "${size} ${model} ${tran}")
+    done <<< "${rows}"
+    ui_menu "Choose the internal disk to install RetroNAS Appliance OS onto" "${items[@]}"
+}
+
+pick_source() {
+    local choice f offline=() items
+    items=(latest "Latest release from GitHub (${RELEASE_REPO})" url "Custom image URL" offline "Local .raw.xz file on this USB (offline)")
+    choice="$(ui_menu 'Where should the installer get the RetroNAS OS image?' "${items[@]}")"
+    case "${choice}" in
+        latest) SOURCE_KIND="url"; SOURCE_VALUE="${DEFAULT_URL}" ;;
+        url)
+            SOURCE_KIND="url"
+            SOURCE_VALUE="$(ui_input 'Image URL (.raw.xz)')"
+            [ -n "${SOURCE_VALUE}" ] || die "no URL entered" ;;
+        offline)
+            while IFS= read -r f; do [ -n "${f}" ] && offline+=("${f}" "local file"); done < <(find_offline_images)
+            if [ "${#offline[@]}" -eq 0 ]; then
+                SOURCE_VALUE="$(ui_input 'Path to local .raw.xz file')"
+            elif [ "${#offline[@]}" -eq 2 ]; then
+                SOURCE_VALUE="${offline[0]}"
+            else
+                SOURCE_VALUE="$(ui_menu 'Choose the local image' "${offline[@]}")"
+            fi
+            SOURCE_KIND="file"
+            [ -f "${SOURCE_VALUE}" ] || die "image file not found: ${SOURCE_VALUE}" ;;
+        *) die "no image source selected" ;;
+    esac
+}
+
+confirm_target() {
+    local answer=""
+    if [ "${ASSUME_YES}" -eq 1 ]; then
+        return 0
+    fi
+    echo
+    echo "!!! ALL DATA ON ${TARGET} WILL BE ERASED !!!"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        echo "(dry run: nothing will be written)"
+    fi
+    read -r -p "Type the device name ${TARGET} to confirm: " answer || true
+    [ "${answer}" = "${TARGET}" ] || die "confirmation did not match; aborting"
+}
+
+# ---------- write ----------
+
+write_image() {
+    local img="$1"
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        log "DRY-RUN: xz -dc ${img} | dd of=${TARGET} bs=4M status=progress conv=fsync"
+        log "DRY-RUN: sync"
+        return 0
+    fi
+    [ "$(id -u)" -eq 0 ] || die "writing to ${TARGET} requires root"
+    log "Writing RetroNAS Appliance OS to ${TARGET} ..."
+    xz -dc "${img}" | dd of="${TARGET}" bs=4M status=progress conv=fsync
+    sync
+    blockdev --rereadpt "${TARGET}" 2>/dev/null || partprobe "${TARGET}" 2>/dev/null || true
+    log "Write complete."
+}
+
+offer_reboot() {
+    local ans=""
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        return 0
+    fi
+    if [ "${REBOOT_AFTER}" -eq 1 ]; then
+        systemctl reboot || reboot
+        return 0
+    fi
+    if [ "${ASSUME_YES}" -eq 1 ] || [ ! -t 0 ]; then
+        log "Remove the USB stick and reboot to start the RetroNAS first-boot wizard."
+        return 0
+    fi
+    read -r -p "Reboot now into the RetroNAS OS first-boot wizard? [y/N]: " ans || true
+    if [[ "${ans}" =~ ^[Yy] ]]; then
+        log "Remove the USB stick when the screen goes blank."
+        sync
+        systemctl reboot || reboot
+    else
+        log "Remove the USB stick and reboot when ready."
+    fi
+}
+
+cleanup() {
+    if [ -n "${WORKDIR}" ] && [ -d "${WORKDIR}" ]; then
+        rm -rf "${WORKDIR}"
+    fi
+}
+
+main() {
+    parse_args "$@"
+
+    if [ "${MODE}" = "list" ]; then
+        list_disks
+        exit $?
+    fi
+
+    local interactive=0
+    if [ -z "${TARGET}" ] || [ -z "${SOURCE_KIND}" ]; then
+        interactive=1
+        [ -t 0 ] || die "--disk and an image source (--latest, --url or --image) are required without a terminal"
+        if [ -t 1 ] && command -v dialog >/dev/null 2>&1; then USE_DIALOG=1; fi
+    fi
+
+    if [ -z "${TARGET}" ]; then
+        TARGET="$(pick_target)"
+    fi
+    [ -n "${TARGET}" ] || die "no target disk selected"
+    is_eligible "${TARGET}" || die "${TARGET} is not an eligible target disk (is it the live USB?)"
+
+    if [ -z "${SOURCE_KIND}" ]; then
+        pick_source
+    fi
+
+    if [ "${interactive}" -eq 1 ] || [ "${ASSUME_YES}" -eq 0 ]; then
+        if [ "${interactive}" -eq 0 ] && [ ! -t 0 ]; then
+            die "refusing to write without confirmation; pass --yes"
+        fi
+        confirm_target
+    fi
+
+    WORKDIR="$(mktemp -d)"
+    trap cleanup EXIT
+
+    local img="${WORKDIR}/${IMAGE_NAME}" sums="${WORKDIR}/${SUMS_NAME}" sums_src name
+    log "Image source: ${SOURCE_VALUE}"
+    fetch "${SOURCE_VALUE}" "${img}" || die "could not fetch image from ${SOURCE_VALUE}"
+    sums_src="${SUMS_VALUE:-$(default_sums_for "${SOURCE_VALUE}")}"
+    fetch "${sums_src}" "${sums}" || die "could not fetch ${SUMS_NAME} from ${sums_src}"
+    name="$(basename "${SOURCE_VALUE}")"
+    case "${name}" in
+        *.raw.xz) ;;
+        *) name="${IMAGE_NAME}" ;;
+    esac
+    verify_sha256 "${img}" "${sums}" "${name}" || die "checksum verification failed; not writing"
+    xz -t "${img}" 2>/dev/null || die "${name} is not a valid xz file"
+
+    write_image "${img}"
+    offer_reboot
+}
+
+main "$@"

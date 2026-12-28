@@ -1,0 +1,39 @@
+#!/bin/bash
+# Grow the root filesystem to fill the disk/virtual disk on first boot.
+# cloud-init's growpart also does this; this unit covers boots without a
+# cloud-init datasource (bare metal flashed from .raw.xz).
+set -euo pipefail
+
+ROOT="${RETRONAS_OS_ROOT:-}"
+STATE_DIR="${ROOT}/var/lib/retronas-os"
+mkdir -p "${STATE_DIR}"
+
+if [ -n "${ROOT}" ]; then
+    echo "sandbox root set; skipping growroot"
+    touch "${STATE_DIR}/growroot.done"
+    exit 0
+fi
+
+src="$(findmnt -n -o SOURCE / || true)"
+if [ -z "${src}" ]; then
+    echo "could not determine root device" >&2
+    exit 0
+fi
+
+if command -v growpart >/dev/null 2>&1; then
+    parent="$(lsblk -n -o PKNAME "${src}" 2>/dev/null | head -n1 || true)"
+    partnum="$(lsblk -n -o PARTN "${src}" 2>/dev/null | head -n1 || true)"
+    if [ -n "${parent}" ] && [ -n "${partnum}" ]; then
+        growpart "/dev/${parent}" "${partnum}" || true
+    fi
+fi
+
+fstype="$(findmnt -n -o FSTYPE / || true)"
+case "${fstype}" in
+    ext2|ext3|ext4) resize2fs "${src}" || true ;;
+    btrfs) btrfs filesystem resize max / || true ;;
+    xfs) xfs_growfs / || true ;;
+    *) ;;
+esac
+
+touch "${STATE_DIR}/growroot.done"

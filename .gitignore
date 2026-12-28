@@ -1,0 +1,20 @@
+# mkosi build outputs and caches
+/mkosi.output/
+/mkosi.cache/
+/mkosi.tools/
+/mkosi.tools.manifest
+/mkosi.builddir/
+/mkosi.local.conf
+/mkosi.local/
+/dist/
+*.raw
+*.raw.xz
+*.qcow2
+*.ova
+*.vmdk
+*.vhdx
+*.iso
+SHA256SUMS
+
+# test scratch
+/tests/tmp/

@@ -1,0 +1,5 @@
+enable retronas-banner.service
+enable retronas-banner.timer
+enable retronas-firstboot.service
+enable retronas-growroot.service
+disable ModemManager.service

@@ -1,0 +1,24 @@
+[Unit]
+Description=RetroNAS appliance first-boot setup wizard
+ConditionPathExists=!/var/lib/retronas-os/firstboot.done
+# Do not order after cloud-init.target: that target is After=multi-user.target,
+# and this service is WantedBy=multi-user.target, which creates an ordering cycle.
+# The cycle stops multi-user.target, journald, and cloud-init's final stage.
+# cloud-init provisioning is detected via the done files inside retronas-firstboot.
+After=network-online.target retronas-banner.service
+Wants=network-online.target
+Before=getty.target
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/retronas-firstboot --from-service
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+
+[Install]
+WantedBy=multi-user.target

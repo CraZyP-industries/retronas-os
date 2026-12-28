@@ -1,0 +1,13 @@
+{
+  "id": "classic-mac-appletalk",
+  "name": "Classic Mac + AppleTalk",
+  "description": "Netatalk 4 AFP, AppleTalk (DDP) routing, the Mac OS Updates Hub, and ResFork resource-fork management.",
+  "modules": [
+    "netatalk4",
+    "mac_updates",
+    "resfork",
+    "smb_afp_interop"
+  ],
+  "docker": false,
+  "custom_menu": false
+}

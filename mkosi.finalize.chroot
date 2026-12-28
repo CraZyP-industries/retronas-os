@@ -1,0 +1,36 @@
+#!/bin/bash
+# mkosi finalize script: runs inside the image as the last preparation step.
+set -euo pipefail
+
+# mkosi leaves /etc/initrd-release behind when it builds the initrd inside the
+# image. If it stays, the booted system thinks it is still in the initrd and
+# loops in switch-root forever.
+rm -f /etc/initrd-release
+
+# Fresh machine-id on every deployment.
+: > /etc/machine-id || true
+rm -f /var/lib/dbus/machine-id
+ln -sf /etc/machine-id /var/lib/dbus/machine-id || true
+
+# SSH host keys are generated on first boot so each VM/device is unique.
+rm -f /etc/ssh/ssh_host_*
+
+# resolv.conf via systemd-resolved.
+# mkosi bind-mounts /etc/resolv.conf during the build, so only replace it when
+# it is a regular file or symlink we can safely rewrite.
+if [ ! -L /etc/resolv.conf ] && mountpoint -q /etc/resolv.conf 2>/dev/null; then
+    echo "/etc/resolv.conf is bind-mounted during build; leaving it"
+else
+    ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+fi
+
+# Clean package caches to keep the image small.
+apt-get clean || true
+rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /tmp/* /var/tmp/* || true
+
+# Trim RetroNAS git checkout metadata noise (keep .git so "retronas update" works).
+if [ -d /opt/retronas/.git ]; then
+    git -C /opt/retronas gc --quiet || true
+fi
+
+echo "==> retronas-os finalize: done"
