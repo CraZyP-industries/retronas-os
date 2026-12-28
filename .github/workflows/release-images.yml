@@ -1,0 +1,93 @@
+---
+name: Release images
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.1.0). Leave empty to build without publishing."
+        required: false
+        default: ""
+      publish:
+        description: "Publish the images to a GitHub Release"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build appliance images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mkosi systemd-ukify systemd-boot systemd-boot-efi \
+            qemu-utils qemu-system-x86 ovmf xz-utils xorriso squashfs-tools mtools \
+            grub-pc-bin grub-efi-amd64-bin grub-efi-amd64 dosfstools cloud-image-utils \
+            debian-archive-keyring uidmap jq shellcheck
+          mkosi --version
+
+      - name: Offline tests
+        run: bash tests/test-retronas-os.sh
+
+      - name: Decide version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "publish=${{ inputs.publish || 'false' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build amd64 images (qcow2, raw.xz, ova, vhdx)
+        run: sudo scripts/build-images.sh --arch amd64 --version "${{ steps.ver.outputs.version || 'dev' }}"
+
+      - name: Build arm64 image (qcow2, raw.xz)
+        run: |
+          sudo apt-get install -y qemu-user-static binfmt-support
+          sudo scripts/build-images.sh --arch arm64 --version "${{ steps.ver.outputs.version || 'dev' }}"
+
+      - name: Build bare-metal installer ISO
+        run: sudo scripts/build-installer-iso.sh --offline-dir dist
+
+      - name: QEMU smoke test (amd64 qcow2, BIOS)
+        run: scripts/qemu-smoke-test.sh dist/retronas-os-amd64.qcow2 --timeout 900 --firmware bios
+
+      - name: QEMU smoke test (amd64 qcow2, UEFI)
+        run: scripts/qemu-smoke-test.sh dist/retronas-os-amd64.qcow2 --timeout 900 --firmware uefi --log dist/uefi.serial.log
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: retronas-os-images
+          path: |
+            dist/*.qcow2
+            dist/*.raw.xz
+            dist/*.ova
+            dist/*.vhdx
+            dist/*.iso
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.publish == 'true' && steps.ver.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.ver.outputs.version }}"
+          files=(dist/*.qcow2 dist/*.raw.xz dist/*.ova dist/*.vhdx dist/*.iso dist/SHA256SUMS)
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --title "RetroNAS Appliance OS $tag" --generate-notes
+          fi
